@@ -4,6 +4,8 @@ After=NetworkManager.service
 Wants=NetworkManager.service
 
 [Service]
+# WIFI_CONNECTION=<NetworkManager connection the speakers are on>
+EnvironmentFile=-/etc/default/wifi-watchdog
 ExecStart=/usr/local/sbin/wifi-watchdog.sh
 Restart=always
 RestartSec=10
