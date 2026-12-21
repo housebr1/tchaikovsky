@@ -139,8 +139,14 @@ For unattended use the controller supervises its own state every `poll.seconds`:
   rebuilt when a speaker appears or disappears. It is formed only when there is
   none, or when `/group` asks for every room that is on. Shutdown does not
   release it.
-- **Backoff** - repeated failures back off up to two minutes instead of
-  hammering the speakers and filling the journal.
+- **Quick retries** - if a song is waiting and no speaker answers, it tries
+  again every `retry.seconds`, then every `poll.seconds` after 20 failures.
+- **Missing rooms are searched for again** - while a remembered room has not
+  been discovered, every `search.waiting.ms` if a song is waiting for speakers,
+  else every `search.idle.ms`.
+- **One dead room does not delay the rest** - rooms are connected in parallel
+  and a start waits at most `connect.wait.ms` for them. A room that timed out is
+  left alone for `connect.cooldown.ms` while others are connected.
 - **Volume survives restarts** - volume, mute, band and the remembered rooms are
   persisted. librespot
   only emits `volume_changed` when the slider actually moves, so without this a
@@ -150,6 +156,21 @@ For unattended use the controller supervises its own state every `poll.seconds`:
   hook, because `alljoyn.jar` registers its own hook and JVM hooks run
   concurrently in no defined order. It stops playback and drops the bus, and
   leaves the speaker group in place.
+
+## librespot watchdog
+
+librespot sometimes never comes back after the network drops: its last log line
+is `Websocket peer does not respond`, the process stays up, and the device is
+dead in the Spotify app. `librespot-watchdog.sh` restarts it when that state has
+lasted two minutes and no audio is being written. Select the device in the app
+again afterwards; a restarted librespot does not resume by itself.
+
+```sh
+sudo install -m 755 librespot-watchdog.sh /usr/local/sbin/
+sudo cp librespot-watchdog.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now librespot-watchdog
+```
 
 ## Options
 
@@ -163,6 +184,11 @@ For unattended use the controller supervises its own state every `poll.seconds`:
 | `volume.ceiling` | `100` | Top of the usable band, 0-100 |
 | `discovery.seconds` | `25` | Initial discovery window |
 | `poll.seconds` | `12` | Supervision interval |
+| `retry.seconds` | `3` | Delay between the first 20 retries when no speaker answers |
+| `connect.wait.ms` | `5000` | Longest a scan waits for a room to connect |
+| `connect.cooldown.ms` | `60000` | Pause before retrying a room that timed out |
+| `search.waiting.ms` | `20000` | Delay between searches for a missing room while a song waits |
+| `search.idle.ms` | `60000` | The same at any other time |
 | `state.file` | `allplay.state` | Remembers volume/mute/band and the group across restarts |
 | `org.alljoyn.bus.address` | `null:` | Router to use |
 

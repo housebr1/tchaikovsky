@@ -93,7 +93,22 @@ public class AllPlayController {
     private static final int DISCOVERY_SECONDS = Integer.getInteger("discovery.seconds", 25);
     private static final int POLL_SECONDS = Integer.getInteger("poll.seconds", 12);
     private static final int CONTROL_PORT = Integer.getInteger("control.port", 8080);
-    private static final int MAX_BACKOFF_SECONDS = 120;
+    /**
+     * Failures only count while a song is waiting for speakers (a paused source
+     * never gets that far), so retry quickly at first and never slower than the
+     * normal poll. The old backoff, up to two minutes, was itself the silence:
+     * the speakers answered again somewhere in a 36s sleep (10:27:24-10:28:00,
+     * 2026-12-21).
+     */
+    private static final int RETRY_SECONDS = Integer.getInteger("retry.seconds", 3);
+    private static final int FAST_RETRIES = 20;
+    /**
+     * How long a scan waits for a room to accept its session. Five healthy rooms
+     * take about 1.5s in all; one that is gone takes 25s to say so.
+     */
+    private static final long CONNECT_WAIT_MS = Long.getLong("connect.wait.ms", 5000);
+    /** After a room timed out, leave it alone this long while others answer. */
+    private static final long CONNECT_COOLDOWN_MS = Long.getLong("connect.cooldown.ms", 60000);
     private static final int GRACE_SECONDS = 40;
     /**
      * Periodic group scan while streaming; 0 = only at play, pause and resume.
@@ -110,6 +125,20 @@ public class AllPlayController {
     /** Discovered speakers by device id. Written from the AllJoyn callback thread. */
     private final Map<String, Speaker> speakers = new ConcurrentHashMap<String, Speaker>();
     private final CountDownLatch firstSpeaker = new CountDownLatch(1);
+    /**
+     * How often to search again for a remembered room that was not discovered:
+     * while a song is waiting for speakers, and otherwise. When the speakers'
+     * multicast announcements do not reach this host, only the answers to a
+     * search are left, and AllJoyn acts on few of those: all five answered
+     * within 4s and none was discovered for two minutes (10:45:16, 2026-12-21).
+     * Why it ignores them is not known.
+     */
+    private static final long SEARCH_WAITING_MS = Long.getLong("search.waiting.ms", 20000);
+    private static final long SEARCH_IDLE_MS = Long.getLong("search.idle.ms", 60000);
+    private long lastSearchAt = 0;
+    private String lastMissing = "";
+    /** Latest connection attempt per room, by device id. Guarded by itself. */
+    private final Map<String, ConnectAttempt> connectAttempts = new HashMap<String, ConnectAttempt>();
 
     private AllPlay allPlay;
     private volatile Speaker master;
@@ -242,14 +271,42 @@ public class AllPlayController {
                 consecutiveFailures++;
                 lastError = e.getClass().getSimpleName() + ": " + e.getMessage();
                 streaming = false;
-                // Back off so a persistent fault does not hammer the speakers or
-                // fill the journal, but keep checking often enough to self-heal.
-                sleepSeconds = Math.min(POLL_SECONDS * consecutiveFailures, MAX_BACKOFF_SECONDS);
+                sleepSeconds = retryDelaySeconds(consecutiveFailures);
                 log("supervision failed (" + consecutiveFailures + "x): " + lastError
                         + "; retrying in " + sleepSeconds + "s");
             }
             Thread.sleep(TimeUnit.SECONDS.toMillis(sleepSeconds));
         }
+    }
+
+    private void searchForMissingRooms() throws AllPlayException {
+        List<String> ids = savedIds;
+        List<String> names = savedNames;
+        List<String> missing = new ArrayList<String>();
+        for (int i = 0; i < ids.size() && i < names.size(); i++) {
+            if (!speakers.containsKey(ids.get(i))) {
+                missing.add(names.get(i));
+            }
+        }
+        String now = missing.isEmpty() && speakers.isEmpty() ? "any speaker" : joinList(missing);
+        if (now.isEmpty()) {
+            lastMissing = "";
+            return;
+        }
+        boolean waiting = !sourcePaused && !streaming;
+        if (System.currentTimeMillis() - lastSearchAt < (waiting ? SEARCH_WAITING_MS : SEARCH_IDLE_MS)) {
+            return;
+        }
+        if (!now.equals(lastMissing)) {
+            lastMissing = now;
+            log("not discovered yet: " + now + "; searching again");
+        }
+        lastSearchAt = System.currentTimeMillis();
+        allPlay.discoverSpeakers();
+    }
+
+    private static int retryDelaySeconds(int failures) {
+        return failures <= FAST_RETRIES ? Math.min(RETRY_SECONDS, POLL_SECONDS) : POLL_SECONDS;
     }
 
     private void superviseOnce() throws Exception {
@@ -258,6 +315,7 @@ public class AllPlayController {
             reconnectBus();
             return;
         }
+        searchForMissingRooms();
         // The source told us it paused. Icecast still answers 200 because ffmpeg
         // stays connected, so without this the loop sees a live stream plus
         // streaming=false and starts playback straight back up - undoing the
@@ -439,8 +497,7 @@ public class AllPlayController {
     /**
      * Scan, and connect the zone's lead, without the controller lock. Every
      * path that looks at the group does this first and locks only to act on
-     * the result. A room that refuses its session costs ~25s per connect()
-     * (16:34:59-16:35:25), and a scan under the lock held /resume long enough
+     * the result. A room that refuses its session can cost CONNECT_WAIT_MS, and a scan under the lock held /resume long enough
      * that the bridge's curl timed out (16:35:44).
      */
     private Scan scanForGroup() {
@@ -496,10 +553,11 @@ public class AllPlayController {
         if (lead == null) {
             return null;
         }
-        if (!lead.isConnected() && !connect(lead)) {
-            return null;
+        if (!lead.isConnected()) {
+            // The group cannot play without its lead, so no cooldown here.
+            awaitConnect(startConnect(lead));
         }
-        return lead.isConnected() ? lead : null;
+        return isReady(lead) ? lead : null;
     }
 
     /**
@@ -532,8 +590,11 @@ public class AllPlayController {
     private Scan scanSpeakers(boolean reconnect) {
         Scan scan = new Scan();
         Map<String, ZoneHit> zones = new LinkedHashMap<String, ZoneHit>();
+        if (reconnect) {
+            connectMissing();
+        }
         for (Speaker speaker : speakers.values()) {
-            if (!speaker.isConnected() && (!reconnect || !connect(speaker))) {
+            if (!isReady(speaker)) {
                 continue;
             }
             scan.connected.add(speaker);
@@ -867,6 +928,100 @@ public class AllPlayController {
         return min + (int) Math.round((max - min) * (banded / 100.0));
     }
 
+    /**
+     * Connects every room that is not connected, all at once, and waits at most
+     * {@link #CONNECT_WAIT_MS}. One after another, a room that was gone held up
+     * the four that were ready for 25s before every start (10:28:00-10:28:25,
+     * 2026-12-21). An attempt that outlives the wait carries on by itself, and
+     * the next scan picks the room up if it succeeded.
+     */
+    private void connectMissing() {
+        boolean anyReady = false;
+        for (Speaker speaker : speakers.values()) {
+            anyReady |= isReady(speaker);
+        }
+        List<ConnectAttempt> attempts = new ArrayList<ConnectAttempt>();
+        for (Speaker speaker : speakers.values()) {
+            // The cooldown is only to spare rooms that are playing. With nobody
+            // connected there is nothing to spare, and every try counts.
+            if (!speaker.isConnected() && !(anyReady && coolingDown(speaker))) {
+                attempts.add(startConnect(speaker));
+            }
+        }
+        for (ConnectAttempt attempt : attempts) {
+            awaitConnect(attempt);
+        }
+    }
+
+    /** Joins the attempt already running for this room, or starts one. */
+    private ConnectAttempt startConnect(final Speaker speaker) {
+        final ConnectAttempt attempt;
+        synchronized (connectAttempts) {
+            ConnectAttempt running = connectAttempts.get(speaker.getId());
+            if (running != null && running.speaker == speaker && running.done.getCount() > 0) {
+                return running;
+            }
+            attempt = new ConnectAttempt(speaker);
+            connectAttempts.put(speaker.getId(), attempt);
+        }
+        Thread thread = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    // Another scan may have connected it since the caller looked.
+                    if (!speaker.isConnected() && !connect(speaker)) {
+                        attempt.failedAt = System.currentTimeMillis();
+                    }
+                } finally {
+                    attempt.done.countDown();
+                }
+            }
+        }, "allplay-connect-" + speaker.getName().replace(' ', '-'));
+        thread.setDaemon(true);
+        thread.start();
+        return attempt;
+    }
+
+    /** Waits until the attempt is over or is CONNECT_WAIT_MS old, whoever started it. */
+    private void awaitConnect(ConnectAttempt attempt) {
+        long left = attempt.startedAt + CONNECT_WAIT_MS - System.currentTimeMillis();
+        try {
+            if (left <= 0 ? attempt.done.getCount() == 0
+                    : attempt.done.await(left, TimeUnit.MILLISECONDS)) {
+                return;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return;
+        }
+        if (!attempt.slowLogged) {
+            attempt.slowLogged = true;
+            log(attempt.speaker.getName() + " has not answered in " + CONNECT_WAIT_MS
+                    + "ms, going on without it");
+        }
+    }
+
+    /** Connected, and connect() has finished setting the speaker up. */
+    private boolean isReady(Speaker speaker) {
+        if (!speaker.isConnected()) {
+            return false;
+        }
+        synchronized (connectAttempts) {
+            ConnectAttempt attempt = connectAttempts.get(speaker.getId());
+            return attempt == null || attempt.speaker != speaker || attempt.done.getCount() == 0;
+        }
+    }
+
+    /** True for a while after a room timed out. A quick refusal does not count. */
+    private boolean coolingDown(Speaker speaker) {
+        synchronized (connectAttempts) {
+            ConnectAttempt attempt = connectAttempts.get(speaker.getId());
+            return attempt != null && attempt.speaker == speaker && attempt.failedAt > 0
+                    && attempt.failedAt - attempt.startedAt >= CONNECT_WAIT_MS
+                    && System.currentTimeMillis() - attempt.failedAt < CONNECT_COOLDOWN_MS;
+        }
+    }
+
+    /** Blocks for as long as AllJoyn does. Scans go through {@link #startConnect}. */
     private boolean connect(Speaker speaker) {
         try {
             speaker.connect();
@@ -922,6 +1077,7 @@ public class AllPlayController {
             }
         });
         allPlay.connect();
+        lastSearchAt = System.currentTimeMillis();
         allPlay.discoverSpeakers();
     }
 
@@ -1815,6 +1971,19 @@ public class AllPlayController {
 
         ZoneHit(String zoneId) {
             this.zoneId = zoneId;
+        }
+    }
+
+    private static final class ConnectAttempt {
+        final Speaker speaker;
+        final long startedAt = System.currentTimeMillis();
+        final CountDownLatch done = new CountDownLatch(1);
+        /** 0 unless it failed. */
+        volatile long failedAt;
+        volatile boolean slowLogged;
+
+        ConnectAttempt(Speaker speaker) {
+            this.speaker = speaker;
         }
     }
 

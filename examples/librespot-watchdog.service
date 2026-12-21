@@ -1,0 +1,11 @@
+[Unit]
+Description=Restart librespot when it loses Spotify and does not reconnect
+After=raspotify.service
+
+[Service]
+ExecStart=/usr/local/sbin/librespot-watchdog.sh
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
